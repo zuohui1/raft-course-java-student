@@ -510,7 +510,12 @@ public class Raft {
                 } else {
                     int start = lastApplied + 1;
                     int end = Math.min(commitIndex, log.size() - 1);
-                    entries = start <= end ? log.tail(start) : java.util.Collections.emptyList();
+                    if (start <= end) {
+                        List<LogEntry> all = log.tail(start);
+                        entries = new java.util.ArrayList<>(all.subList(0, end - start + 1));
+                    } else {
+                        entries = java.util.Collections.emptyList();
+                    }
                 }
             }
             // 锁外投递到应用层
