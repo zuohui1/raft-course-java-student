@@ -130,6 +130,7 @@ public class Raft {
         persistLocked();
         int index = log.size() - 1;
         notifyAll();
+        startReplication(currentTerm);
         return new StartResult(index, currentTerm, true);
     }
 
