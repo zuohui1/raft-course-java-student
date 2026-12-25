@@ -5,7 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * ★ 学生骨架 ★ —— 带快照的日志（对应 Go 版 raft_log.go）。
+ * 带快照的日志（对应 Go 版 raft_log.go）。
  *
  * <h2>索引方案：一条"哨兵条目"</h2>
  * <pre>
@@ -13,14 +13,6 @@ import java.util.List;
  *   tailLog 下标:              0     |        1       ......... len-1
  *                      （哨兵，term = snapLastTerm，commandValid = false）
  * </pre>
- * <ul>
- *   <li>{@code size() = snapLastIdx + tailLog.size()}；</li>
- *   <li>{@code idx(logicIdx) = logicIdx - snapLastIdx}，越界要主动抛异常（帮你早发现 bug）。</li>
- * </ul>
- *
- * <p><b>为什么要哨兵？</b> {@code AppendEntries} 要用
- * {@code log.at(prevLogIndex).term}，而 prevLogIndex 可能正好等于 snapLastIdx。
- * 有哨兵就不用在每个调用点特判快照边界。
  */
 public class RaftLog implements Serializable {
 
@@ -54,11 +46,15 @@ public class RaftLog implements Serializable {
     }
 
     public void dumpTo(PersistState st) {
-        // TODO(S3): 把 snapLastIdx/snapLastTerm/tailLog 写进 st
+        st.snapLastIdx = snapLastIdx;
+        st.snapLastTerm = snapLastTerm;
+        st.tailLog = new ArrayList<>(tailLog);
     }
 
     public void loadFrom(PersistState st) {
-        // TODO(S3): 从 st 恢复
+        snapLastIdx = st.snapLastIdx;
+        snapLastTerm = st.snapLastTerm;
+        tailLog = new ArrayList<>(st.tailLog);
     }
 
     // ------------------------------------------------------------------
@@ -66,36 +62,44 @@ public class RaftLog implements Serializable {
     // ------------------------------------------------------------------
 
     public int size() {
-        // TODO(S2): snapLastIdx + tailLog.size()
-        return 0;
+        return snapLastIdx + tailLog.size();
     }
 
     public int idx(int logicIdx) {
-        // TODO(S2): 越界抛 IllegalStateException，否则返回 logicIdx - snapLastIdx
-        return 0;
+        if (logicIdx < snapLastIdx || logicIdx > size() - 1) {
+            throw new IllegalStateException("raft log idx out of range: " + logicIdx
+                    + " log=[" + snapLastIdx + "," + size() + ")");
+        }
+        return logicIdx - snapLastIdx;
     }
 
     public LogEntry at(int logicIdx) {
-        // TODO(S2)
-        return null;
+        return tailLog.get(idx(logicIdx));
     }
 
     /** @return {@code {index, term}} */
     public int[] last() {
-        // TODO(S2)
-        return new int[]{0, 0};
+        int index = size() - 1;
+        return new int[]{index, tailLog.get(tailLog.size() - 1).term};
     }
 
     /** 该 term 的第一条日志 index；找不到返回 0（用于冲突加速回退）。 */
     public int firstFor(int term) {
-        // TODO(S2)
+        for (int i = 1; i < tailLog.size(); i++) {
+            if (tailLog.get(i).term == term) {
+                return snapLastIdx + i;
+            }
+        }
         return 0;
     }
 
     /** {@code [startIdx, size())} 的副本。 */
     public List<LogEntry> tail(int startIdx) {
-        // TODO(S2)
-        return java.util.Collections.emptyList();
+        if (startIdx >= size()) {
+            return new ArrayList<>();
+        }
+        int from = idx(startIdx);
+        return new ArrayList<>(tailLog.subList(from, tailLog.size()));
     }
 
     // ------------------------------------------------------------------
@@ -103,27 +107,45 @@ public class RaftLog implements Serializable {
     // ------------------------------------------------------------------
 
     public void append(LogEntry e) {
-        // TODO(S2)
+        tailLog.add(e);
     }
 
     /** 覆盖式写入：截断 prevIdx 之后的内容再追加（Raft 修复分歧的唯一手段）。 */
     public void appendFrom(int logicPrevIndex, List<LogEntry> entries) {
-        // TODO(S2)
+        int keep = idx(logicPrevIndex) + 1;
+        tailLog = new ArrayList<>(tailLog.subList(0, keep));
+        if (entries != null) {
+            tailLog.addAll(entries);
+        }
     }
 
     /** 应用层检查点：把 index 变成新哨兵，保留其后的尾巴。 */
     public void doSnapshot(int index, byte[] snap) {
-        // TODO(S4)
+        if (index <= snapLastIdx) {
+            return;
+        }
+        int i = idx(index);
+        snapLastIdx = index;
+        snapLastTerm = tailLog.get(i).term;
+        snapshot = snap;
+        List<LogEntry> next = new ArrayList<>();
+        next.add(new LogEntry(snapLastTerm, false, null));   // 新哨兵
+        next.addAll(tailLog.subList(i + 1, tailLog.size()));
+        tailLog = next;
     }
 
     /** 安装 leader 的快照：丢弃全部本地日志。 */
     public void installSnapshot(int index, int term, byte[] snap) {
-        // TODO(S4)
+        snapLastIdx = index;
+        snapLastTerm = term;
+        snapshot = snap;
+        List<LogEntry> next = new ArrayList<>();
+        next.add(new LogEntry(snapLastTerm, false, null));
+        tailLog = next;
     }
 
     @Override
     public String toString() {
-        // 调试用，可以先留空
         return "log[" + snapLastIdx + ", " + size() + ")";
     }
 }

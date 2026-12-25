@@ -1,39 +1,25 @@
 package course.raft;
 
 import course.labrpc.ClientEnd;
+import course.labgob.LabGob;
 import course.labstore.Persister;
+import course.util.Tasks;
 
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * ★ 学生骨架 ★ —— 按 S1~S4 的顺序把 {@code TODO(Sx)} 补完。
+ * Raft 副本实现（S1 选举 / S2 日志复制 / S3 持久化 / S4 快照）。
  *
- * <p>这里只保留了"必须由你填"的部分：状态字段、构造、以及 Raft 对外的 API 与
- * 三个 RPC handler。完整参考实现在 {@code solution/src/course/raft/Raft.java}，
- * 但请先自己写，卡住了再看。
- *
- * <h2>对应关系（Go 版 → 本文件章节）</h2>
- * <pre>
- *   raft.go              → §1 状态与构造、§2 角色转换与公共 API
- *   raft_election.go     → §3 选举           S1
- *   raft_replication.go  → §4 日志复制        S2
- *   raft_persistence.go  → §5 持久化          S3
- *   raft_compaction.go   → §6 日志压缩        S4
- *   raft_application.go  → §7 应用循环        S2
- * </pre>
- *
- * <h2>并发约定（务必遵守，否则会死锁或数据竞争）</h2>
- * <ul>
- *   <li>所有状态访问都在 {@code synchronized (this)} 里（等价于 Go 的 {@code rf.mu}）；</li>
- *   <li>{@code applyCh} 的发送<b>必须在锁外</b>；</li>
- *   <li>RPC 调用（{@code peers[i].call}）一律在锁外发起，回到回调里再加锁处理；</li>
- *   <li>以 {@code Locked} 结尾的方法表示"调用者必须已持锁"。</li>
- * </ul>
+ * <p>并发约定：所有状态读写都在 {@code synchronized (this)} 内；applyCh 发送在锁外；
+ * RPC 调用在锁外发起，回到回调里再加锁；以 {@code Locked} 结尾的方法调用者必须已持锁。
  */
 public class Raft {
 
     // ==================================================================
-    // §1 状态与构造（已给出，不用改）
+    // §1 状态与构造
     // ==================================================================
 
     static final long ELECTION_TIMEOUT_MIN_MS = 250;
@@ -63,6 +49,11 @@ public class Raft {
     long electionStartNanos;
     long electionTimeoutMs;
 
+    private boolean dead = false;
+    private Thread electionThread;
+    private Thread replicationThread;
+    private Thread appThread;
+
     public Raft(ClientEnd[] peers, int me, Persister persister, BlockingQueue<ApplyMsg> applyCh) {
         this.peers = peers;
         this.persister = persister;
@@ -73,9 +64,11 @@ public class Raft {
         this.matchIndex = new int[peers.length];
         this.log = new RaftLog(INVALID_INDEX, INVALID_TERM, null, null);
 
-        // TODO(S1): 启动 electionTicker、applicationTicker 两个循环线程
-        //           参考实现：Tasks.spawnLoop("raft-" + me + "-election", this::electionTicker)
-        // TODO(S3): 在启动前调用 readPersist(persister.readRaftState()) 恢复状态
+        readPersist(persister.readRaftState());
+        resetElectionTimerLocked();
+
+        electionThread = Tasks.spawnLoop("raft-" + me + "-election", this::electionTicker);
+        appThread = Tasks.spawnLoop("raft-" + me + "-apply", this::applicationTicker);
     }
 
     // ==================================================================
@@ -84,17 +77,34 @@ public class Raft {
 
     /** 降级为 follower。注意：term 相同时不要清掉 votedFor。 */
     private void becomeFollowerLocked(int term) {
-        // TODO(S1)
+        if (term > currentTerm) {
+            currentTerm = term;
+            votedFor = -1;
+            persistLocked();
+        }
+        role = Role.FOLLOWER;
+        resetElectionTimerLocked();
     }
 
     /** term++，投自己一票，并**重置选举计时器**（漏了这句会选举风暴）。 */
     private void becomeCandidateLocked() {
-        // TODO(S1)
+        currentTerm++;
+        role = Role.CANDIDATE;
+        votedFor = me;
+        persistLocked();
+        resetElectionTimerLocked();
     }
 
     /** 只有 Candidate 能当选；初始化 nextIndex/matchIndex。 */
     private void becomeLeaderLocked() {
-        // TODO(S1)
+        if (role != Role.CANDIDATE) {
+            return;
+        }
+        role = Role.LEADER;
+        for (int i = 0; i < peers.length; i++) {
+            nextIndex[i] = log.size();
+            matchIndex[i] = 0;
+        }
     }
 
     /** 迟到的回包是否已经"不属于当年那场选举/那一届 leader"。 */
@@ -102,29 +112,37 @@ public class Raft {
         return !(currentTerm == term && role == r);
     }
 
-    public State getState() {
-        // TODO(S1): 返回 (currentTerm, role == LEADER)
-        return new State(0, false);
+    public synchronized State getState() {
+        return new State(currentTerm, role == Role.LEADER);
     }
 
     public int getRaftStateSize() {
-        // TODO(S4): 返回 persister.raftStateSize()
-        return 0;
+        return persister.raftStateSize();
     }
 
     /** 只有 leader 能接受命令；返回追加后的 index/term。 */
-    public StartResult start(Object command) {
-        // TODO(S2): 非 leader 返回 StartResult.NOT_LEADER；
-        //           leader 追加 LogEntry(currentTerm, true, command) 并持久化
-        return StartResult.NOT_LEADER;
+    public synchronized StartResult start(Object command) {
+        if (role != Role.LEADER) {
+            return StartResult.NOT_LEADER;
+        }
+        LogEntry e = new LogEntry(currentTerm, true, command);
+        log.append(e);
+        persistLocked();
+        int index = log.size() - 1;
+        notifyAll();
+        return new StartResult(index, currentTerm, true);
     }
 
-    public void kill() {
-        // TODO(S1): 置 dead 标记、notifyAll 唤醒 apply 循环、interrupt 所有 ticker
+    public synchronized void kill() {
+        dead = true;
+        notifyAll();
+        if (electionThread != null) electionThread.interrupt();
+        if (replicationThread != null) replicationThread.interrupt();
+        if (appThread != null) appThread.interrupt();
     }
 
-    public boolean killed() {
-        return false;   // TODO(S1): 返回 dead 标记
+    public synchronized boolean killed() {
+        return dead;
     }
 
     // ==================================================================
@@ -132,38 +150,105 @@ public class Raft {
     // ==================================================================
 
     void resetElectionTimerLocked() {
-        // TODO(S1): electionStartNanos = System.nanoTime();
-        //           electionTimeoutMs = 250 + rand(150)
+        electionStartNanos = System.nanoTime();
+        electionTimeoutMs = ELECTION_TIMEOUT_MIN_MS
+                + ThreadLocalRandom.current().nextInt((int) (ELECTION_TIMEOUT_MAX_MS - ELECTION_TIMEOUT_MIN_MS + 1));
     }
 
     boolean isElectionTimeoutLocked() {
-        // TODO(S1): 判断是否已超时
-        return false;
+        return (System.nanoTime() - electionStartNanos) / 1_000_000 > electionTimeoutMs;
     }
 
-    /** 候选人的最后一条日志是否比我旧？旧就拒绝给他投票。 */
+    /** 候选人的最后一条日志是否比我新（新才给他投票）。 */
     boolean isMoreUpToDateLocked(int candidateIndex, int candidateTerm) {
-        // TODO(S1): 先比最后一条的 term，再比长度
-        return false;
+        int[] last = log.last();
+        int myTerm = last[1];
+        int myIndex = last[0];
+        if (candidateTerm != myTerm) {
+            return candidateTerm > myTerm;
+        }
+        return candidateIndex >= myIndex;
     }
 
     /** RPC handler：Raft.RequestVote */
     public void RequestVote(RequestVoteArgs args, RequestVoteReply reply) {
-        // TODO(S1): 四道闸
-        //   ① args.term < currentTerm → 拒绝
-        //   ② args.term > currentTerm → 降级
-        //   ③ votedFor != -1          → 拒绝
-        //   ④ 候选人日志不如我新       → 拒绝
-        //   通过：投票 + 持久化 + 重置选举计时器
+        synchronized (this) {
+            reply.term = currentTerm;
+            reply.voteGranted = false;
+            if (args.term < currentTerm) {
+                return;
+            }
+            if (args.term > currentTerm) {
+                becomeFollowerLocked(args.term);
+            }
+            if (votedFor != -1) {
+                return;
+            }
+            if (!isMoreUpToDateLocked(args.lastLogIndex, args.lastLogTerm)) {
+                return;
+            }
+            reply.voteGranted = true;
+            votedFor = args.candidateId;
+            persistLocked();
+            resetElectionTimerLocked();
+        }
     }
 
     void startElection(int term) {
-        // TODO(S1): 自己一票，然后给每个 peer 起一个线程发 RequestVote
-        //   回包处理顺序：对齐 term → 检查 contextLost → 计票 → 过半则 becomeLeader + 启动复制
+        AtomicInteger votes = new AtomicInteger(1);
+        for (int peer = 0; peer < peers.length; peer++) {
+            if (peer == me) {
+                continue;
+            }
+            final int p = peer;
+            RequestVoteArgs args = new RequestVoteArgs();
+            args.term = term;
+            args.candidateId = me;
+            int[] last = log.last();
+            args.lastLogIndex = last[0];
+            args.lastLogTerm = last[1];
+            Tasks.run(() -> {
+                RequestVoteReply reply = new RequestVoteReply();
+                boolean ok = peers[p].call("Raft.RequestVote", args, reply);
+                if (!ok) {
+                    return;
+                }
+                synchronized (this) {
+                    if (contextLostLocked(Role.CANDIDATE, term)) {
+                        return;
+                    }
+                    if (reply.term > currentTerm) {
+                        becomeFollowerLocked(reply.term);
+                        return;
+                    }
+                    if (reply.voteGranted) {
+                        if (votes.incrementAndGet() > peers.length / 2) {
+                            becomeLeaderLocked();
+                            startReplication(term);
+                            replicationThread = Tasks.spawnLoop("raft-" + me + "-replication",
+                                    () -> replicationTicker(term));
+                        }
+                    }
+                }
+            });
+        }
     }
 
     private void electionTicker() {
-        // TODO(S1): while (!killed()) { 若 role != LEADER 且超时 → becomeCandidate + startElection; sleep(50~350ms) }
+        while (!killed()) {
+            synchronized (this) {
+                if (role != Role.LEADER && isElectionTimeoutLocked()) {
+                    becomeCandidateLocked();
+                    startElection(currentTerm);
+                }
+            }
+            try {
+                Tasks.sleep(50 + ThreadLocalRandom.current().nextInt(301));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     // ==================================================================
@@ -172,18 +257,164 @@ public class Raft {
 
     /** RPC handler：Raft.AppendEntries */
     public void AppendEntries(AppendEntriesArgs args, AppendEntriesReply reply) {
-        // TODO(S2): 对齐 term → 续命选举计时器 → 三条拒绝路径（我太短 / 已被快照裁掉 / term 冲突）
-        //           → appendFrom + 持久化 → 推进 commitIndex（记得取 min！）
+        synchronized (this) {
+            reply.term = currentTerm;
+            reply.success = false;
+            if (args.term < currentTerm) {
+                return;
+            }
+            if (args.term >= currentTerm) {
+                becomeFollowerLocked(args.term);
+                resetElectionTimerLocked();
+            }
+            // ① 我太短
+            if (args.prevLogIndex >= log.size()) {
+                reply.conflictTerm = INVALID_TERM;
+                reply.conflictIndex = log.size();
+                return;
+            }
+            // ② 这段已被快照裁掉
+            if (args.prevLogIndex < log.snapLastIdx) {
+                reply.conflictTerm = log.snapLastTerm;
+                reply.conflictIndex = log.snapLastIdx;
+                return;
+            }
+            // ③ term 冲突
+            if (log.at(args.prevLogIndex).term != args.prevLogTerm) {
+                reply.conflictTerm = log.at(args.prevLogIndex).term;
+                reply.conflictIndex = log.firstFor(reply.conflictTerm);
+                return;
+            }
+            log.appendFrom(args.prevLogIndex, args.entries);
+            persistLocked();
+            reply.success = true;
+            int lastNew = args.prevLogIndex + args.entries.size();
+            int newCommit = Math.min(args.leaderCommit, lastNew);
+            if (newCommit > commitIndex) {
+                commitIndex = newCommit;
+                notifyAll();
+            }
+        }
     }
 
     boolean startReplication(int term) {
-        // TODO(S2): 对每个 peer 计算 prevIdx/prevTerm/entries，起线程发 AppendEntries
-        //           若 prevIdx < log.snapLastIdx 则改发 InstallSnapshot（S4）
-        return false;
+        synchronized (this) {
+            if (contextLostLocked(Role.LEADER, term)) {
+                return false;
+            }
+            for (int peer = 0; peer < peers.length; peer++) {
+                if (peer == me) {
+                    matchIndex[me] = log.size() - 1;
+                    continue;
+                }
+                final int p = peer;
+                int prevIdx = nextIndex[peer] - 1;
+                if (prevIdx < log.snapLastIdx) {
+                    // 对端太落后：发 InstallSnapshot
+                    InstallSnapshotArgs snapArgs = new InstallSnapshotArgs();
+                    snapArgs.term = currentTerm;
+                    snapArgs.leaderId = me;
+                    snapArgs.lastIncludedIndex = log.snapLastIdx;
+                    snapArgs.lastIncludedTerm = log.snapLastTerm;
+                    snapArgs.snapshot = log.snapshot;
+                    Tasks.run(() -> installToPeer(p, term, snapArgs));
+                    continue;
+                }
+                int prevTerm = prevIdx >= 1 ? log.at(prevIdx).term : INVALID_TERM;
+                List<LogEntry> entries = log.tail(prevIdx + 1);
+                AppendEntriesArgs args = new AppendEntriesArgs();
+                args.term = currentTerm;
+                args.leaderId = me;
+                args.prevLogIndex = prevIdx;
+                args.prevLogTerm = prevTerm;
+                args.entries = entries;
+                args.leaderCommit = commitIndex;
+                Tasks.run(() -> replicateToPeer(p, term, args));
+            }
+            return true;
+        }
+    }
+
+    private void replicateToPeer(int peer, int term, AppendEntriesArgs args) {
+        AppendEntriesReply reply = new AppendEntriesReply();
+        boolean ok = peers[peer].call("Raft.AppendEntries", args, reply);
+        if (!ok) {
+            return;
+        }
+        synchronized (this) {
+            if (contextLostLocked(Role.LEADER, term)) {
+                return;
+            }
+            if (reply.term > currentTerm) {
+                becomeFollowerLocked(reply.term);
+                return;
+            }
+            if (!reply.success) {
+                int oldNext = nextIndex[peer];
+                if (reply.conflictTerm == INVALID_TERM) {
+                    nextIndex[peer] = reply.conflictIndex;
+                } else {
+                    int first = log.firstFor(reply.conflictTerm);
+                    nextIndex[peer] = first != INVALID_INDEX ? first : reply.conflictIndex;
+                }
+                // 只能回退，不能前进（防止乱序旧回包把 nextIndex 推回去）
+                if (nextIndex[peer] > oldNext) {
+                    nextIndex[peer] = oldNext;
+                }
+            } else {
+                matchIndex[peer] = args.prevLogIndex + args.entries.size();
+                nextIndex[peer] = matchIndex[peer] + 1;
+                advanceCommitmentLocked();
+            }
+        }
+    }
+
+    private void installToPeer(int peer, int term, InstallSnapshotArgs args) {
+        InstallSnapshotReply reply = new InstallSnapshotReply();
+        boolean ok = peers[peer].call("Raft.InstallSnapshot", args, reply);
+        if (!ok) {
+            return;
+        }
+        synchronized (this) {
+            if (contextLostLocked(Role.LEADER, term)) {
+                return;
+            }
+            if (reply.term > currentTerm) {
+                becomeFollowerLocked(reply.term);
+                return;
+            }
+            matchIndex[peer] = log.snapLastIdx;
+            nextIndex[peer] = matchIndex[peer] + 1;
+        }
+    }
+
+    /** 多数派都有的最大 index；只提交本任期条目。 */
+    private void advanceCommitmentLocked() {
+        int n = peers.length;
+        int[] matched = new int[n];
+        for (int i = 0; i < n; i++) {
+            matched[i] = matchIndex[i];
+        }
+        java.util.Arrays.sort(matched);
+        int majority = matched[(n - 1) / 2];
+        if (majority > commitIndex && log.at(majority).term == currentTerm) {
+            commitIndex = majority;
+            notifyAll();
+        }
     }
 
     private void replicationTicker(int term) {
-        // TODO(S2): while (!killed()) { startReplication(term)；返回 false 就退出；sleep(REPLICATE_INTERVAL_MS) }
+        while (!killed()) {
+            if (!startReplication(term)) {
+                return;
+            }
+            try {
+                Tasks.sleep(REPLICATE_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     // ==================================================================
@@ -191,37 +422,119 @@ public class Raft {
     // ==================================================================
 
     void persistLocked() {
-        // TODO(S3): 把 currentTerm / votedFor / snapLastIdx / snapLastTerm / tailLog 编码后
-        //           与 log.snapshot 一起原子保存：persister.save(bytes, log.snapshot)
+        RaftLog.PersistState st = new RaftLog.PersistState();
+        st.currentTerm = currentTerm;
+        st.votedFor = votedFor;
+        log.dumpTo(st);
+        persister.save(LabGob.encode(st), log.snapshot);
     }
 
     void readPersist(byte[] data) {
-        // TODO(S3): 反序列化恢复；并让 commitIndex/lastApplied 不小于 log.snapLastIdx
+        if (data == null || data.length == 0) {
+            return;
+        }
+        RaftLog.PersistState st = LabGob.decode(data);
+        currentTerm = st.currentTerm;
+        votedFor = st.votedFor;
+        log.loadFrom(st);
+        log.snapshot = persister.readSnapshot();
+        if (log.snapLastIdx > commitIndex) {
+            commitIndex = log.snapLastIdx;
+            lastApplied = log.snapLastIdx;
+        }
     }
 
     // ==================================================================
     // §6 日志压缩 / 快照（S4）
     // ==================================================================
 
-    public void snapshot(int index, byte[] snapshot) {
-        // TODO(S4): 校验 index <= commitIndex 且 index > log.snapLastIdx
-        //           → log.doSnapshot(index, snapshot) → persistLocked()
+    public synchronized void snapshot(int index, byte[] snapshot) {
+        if (index > commitIndex) {
+            return;
+        }
+        if (index <= log.snapLastIdx) {
+            return;
+        }
+        log.doSnapshot(index, snapshot);
+        persistLocked();
     }
 
     /** RPC handler：Raft.InstallSnapshot */
     public void InstallSnapshot(InstallSnapshotArgs args, InstallSnapshotReply reply) {
-        // TODO(S4): 对齐 term（注意用 >=，同 term 的 Candidate 也要降级）
-        //           → 已装过就忽略 → log.installSnapshot → 持久化 → snapPending=true → 唤醒 apply
+        synchronized (this) {
+            reply.term = currentTerm;
+            if (args.term < currentTerm) {
+                return;
+            }
+            if (args.term >= currentTerm) {
+                becomeFollowerLocked(args.term);
+            }
+            if (log.snapLastIdx >= args.lastIncludedIndex) {
+                return;
+            }
+            log.installSnapshot(args.lastIncludedIndex, args.lastIncludedTerm, args.snapshot);
+            persistLocked();
+            snapPending = true;
+            notifyAll();
+        }
     }
 
     // ==================================================================
     // §7 应用循环（S2/S4）
     // ==================================================================
 
-    void applicationTicker() {
-        // TODO(S2): 用 wait()/notifyAll() 等待 (commitIndex > lastApplied) 或 snapPending
-        //           → 锁内取出 [lastApplied+1, commitIndex] 的条目 → 锁外 put 到 applyCh
-        //           → 锁内推进 lastApplied
-        // TODO(S4): snapPending 时投递 ApplyMsg.ofSnapshot(...)，然后 lastApplied = snapLastIdx
+    private void applicationTicker() {
+        while (!killed()) {
+            List<LogEntry> entries;
+            boolean snap;
+            int base;
+            int snapIdx;
+            int snapTerm;
+            byte[] snapBytes;
+            synchronized (this) {
+                while (!snapPending && commitIndex <= lastApplied) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                snap = snapPending;
+                base = lastApplied;
+                snapIdx = log.snapLastIdx;
+                snapTerm = log.snapLastTerm;
+                snapBytes = log.snapshot;
+                if (snap) {
+                    entries = java.util.Collections.emptyList();
+                } else {
+                    int start = lastApplied + 1;
+                    int end = Math.min(commitIndex, log.size() - 1);
+                    entries = start <= end ? log.tail(start) : java.util.Collections.emptyList();
+                }
+            }
+            // 锁外投递到应用层
+            try {
+                if (snap) {
+                    applyCh.put(ApplyMsg.ofSnapshot(snapBytes, snapIdx, snapTerm));
+                } else {
+                    for (int i = 0; i < entries.size(); i++) {
+                        applyCh.put(ApplyMsg.ofCommand(entries.get(i).command, base + 1 + i));
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            synchronized (this) {
+                if (snap) {
+                    lastApplied = snapIdx;
+                    commitIndex = Math.max(commitIndex, lastApplied);
+                    snapPending = false;
+                } else {
+                    lastApplied += entries.size();
+                }
+            }
+        }
     }
 }
